@@ -6,11 +6,12 @@ does the camera fall back to the local HTTP server. That fallback must follow
 the server's active config: since 2026.8 new HAOS installs listen on port 80,
 and the port can be changed, so a hard-coded 8123 points the worker at nothing.
 
-These run against a real hass (the fixture in conftest.py), so
+These run against a real hass from pytest-homeassistant-custom-component, so
 whether the fallback is reached is decided by core's get_url(), not by a mock.
 """
 
 import pytest
+
 from homeassistant.components.http import ApiConfig
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 

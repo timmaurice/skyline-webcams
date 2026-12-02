@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import types
 
+from pytest_homeassistant.common import MockConfigEntry
+
 from custom_components.skylinewebcams.camera import (
     SkylineWebcamsHlsProxyView,
     async_setup_platform,
@@ -22,7 +24,7 @@ from custom_components.skylinewebcams.helpers import (
     async_running_cameras,
 )
 
-from .conftest import CAMERA_URL, MockConfigEntry, make_entry
+from .conftest import CAMERA_URL, make_entry
 
 
 async def test_an_entry_keeps_its_camera_in_runtime_data(hass, setup_entry):
