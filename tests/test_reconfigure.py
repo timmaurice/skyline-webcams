@@ -15,14 +15,14 @@ from __future__ import annotations
 
 import aiohttp
 import pytest
-from homeassistant.helpers import device_registry as dr, entity_registry as er
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 
 from custom_components.skylinewebcams import config_flow
 from custom_components.skylinewebcams.const import CONF_URL, DOMAIN
 from custom_components.skylinewebcams.helpers import unique_id_for_url
 
-from .conftest import CAMERA_URL, _no_scrape, make_entry
+from .conftest import CAMERA_URL, MockConfigEntry, _no_scrape, make_entry
 
 NEW_URL = CAMERA_URL.replace("schloss-neuschwanstein", "hohenschwangau")
 

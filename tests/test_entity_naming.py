@@ -12,7 +12,8 @@ The async cases run on pytest-asyncio in auto mode, configured in pytest.ini.
 
 from __future__ import annotations
 
-from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 
 from custom_components.skylinewebcams.const import CONF_URL, DOMAIN
 from custom_components.skylinewebcams.helpers import unique_id_for_url
@@ -116,7 +117,10 @@ async def test_a_name_the_user_gave_the_entity_still_wins(hass, setup_entry):
 
     await setup_entry(entry)
 
-    assert hass.states.get(legacy.entity_id).name == "Castle"
+    assert registry.async_get(legacy.entity_id).name == "Castle"
+    # Since core 2026.11 (2026.10.4 still showed "Castle"), the device name goes in
+    # front of a name the user gave an entity with has_entity_name, too.
+    assert hass.states.get(legacy.entity_id).name == "Neuschwanstein Castle"
 
 
 async def test_a_yaml_camera_keeps_its_entity_id_and_name(hass, setup_yaml):
