@@ -1,6 +1,7 @@
 -r requirements.txt
-# Unpinned on purpose: the suite runs on the newest core (see the check in tests.yml).
-homeassistant
+# Home Assistant's own test package: core publishes it with every release and pins
+# that release, so the suite runs on the newest core (see the check in tests.yml).
+pytest-homeassistant
 lxml
 pytest
 pytest-asyncio

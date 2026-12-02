@@ -13,13 +13,12 @@ from __future__ import annotations
 
 import pytest
 from homeassistant.helpers import entity_registry as er
+from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.skylinewebcams import async_migrate_entry
 from custom_components.skylinewebcams.camera import async_setup_platform
 from custom_components.skylinewebcams.const import CONF_URL, DOMAIN
 from custom_components.skylinewebcams.helpers import unique_id_for_url
-
-from .conftest import MockConfigEntry
 
 CAMERA_URL = (
     "https://www.skylinewebcams.com/en/webcam/deutschland/bayern/schwangau/"

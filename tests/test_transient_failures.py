@@ -20,6 +20,7 @@ import aiohttp
 import pytest
 from homeassistant.const import STATE_ON, STATE_UNAVAILABLE
 from homeassistant.util import dt as dt_util
+from pytest_homeassistant.common import async_fire_time_changed
 
 from custom_components.skylinewebcams.camera import (
     FETCH_BACKOFF_MAX_SECONDS,
@@ -27,7 +28,7 @@ from custom_components.skylinewebcams.camera import (
     SkylineWebcamsHlsProxyView,
 )
 
-from .conftest import CAMERA_URL, async_fire_time_changed, make_entry
+from .conftest import CAMERA_URL, make_entry
 
 CAMERA = "camera.neuschwanstein"
 SENSOR = "binary_sensor.neuschwanstein_online"
