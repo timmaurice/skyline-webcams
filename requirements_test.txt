@@ -1,6 +1,6 @@
 -r requirements.txt
+# Unpinned on purpose: the suite runs on the newest core (see the check in tests.yml).
 homeassistant
-pytest-homeassistant-custom-component
 lxml
 pytest
 pytest-asyncio

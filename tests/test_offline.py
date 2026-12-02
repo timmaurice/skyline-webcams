@@ -28,7 +28,6 @@ from bs4 import BeautifulSoup
 from homeassistant.const import STATE_OFF, STATE_ON, STATE_UNAVAILABLE
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
 from custom_components.skylinewebcams import SkylineRuntimeData
 from custom_components.skylinewebcams.binary_sensor import SkylineWebcamsOnlineSensor
@@ -45,7 +44,7 @@ from custom_components.skylinewebcams.diagnostics import (
     async_get_config_entry_diagnostics,
 )
 
-from .conftest import CAMERA_URL, make_entry
+from .conftest import CAMERA_URL, async_fire_time_changed, make_entry
 
 CAMERA = "camera.neuschwanstein"
 SENSOR = "binary_sensor.neuschwanstein_online"
@@ -169,12 +168,16 @@ async def look_again(hass, entry) -> str | None:
     [
         OFFLINE_BLOCK,
         # Any one part of the marker is enough on its own.
-        '<div class="thumb player off"><img src="https://cdn.skylinewebcams.com/'
-        '165.jpg"></div>',
+        (
+            '<div class="thumb player off"><img src="https://cdn.skylinewebcams.com/'
+            '165.jpg"></div>'
+        ),
         '<div class="off-overlay"><span class="badge-off">OFFLINE</span></div>',
         LEGACY_OFFLINE_BLOCK,
-        '<div class="request off"><img src="https://cdn.skylinewebcams.com/165.jpg">'
-        "</div>",
+        (
+            '<div class="request off"><img src="https://cdn.skylinewebcams.com/165.jpg">'
+            "</div>"
+        ),
         '<div class="player-off"><p><strong> Offline </strong></p></div>',
     ],
     ids=[
