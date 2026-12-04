@@ -45,6 +45,8 @@ After installing from HACS, restart Home Assistant. The Marketplace sets up a ne
 
 <!-- ha-marketplace:exclude-end -->
 
+<!-- ha-marketplace:exclude-start -->
+
 ### Docker (Development & Testing)
 
 For a quick trial or development, a Docker environment is provided.
@@ -66,6 +68,8 @@ npm run test:e2e
 ```
 
 The run builds nothing itself (the card bundle is committed; run `npm run build` after editing `frontend/`), starts the compose container if it is not running, and onboards a brand-new instance through the API (user `admin`, password `password`). The specs use synthetic camera states, so they do not need skylinewebcams.com. Stop the container afterwards with `docker compose stop`.
+
+<!-- ha-marketplace:exclude-end -->
 
 ## Configuration
 
