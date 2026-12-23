@@ -248,6 +248,24 @@ video {
   pointer-events: auto;
 }
 
+// Fullscreen where the browser has none for elements, see toggleFullscreen.
+.video-container:popover-open {
+  position: fixed;
+  inset: 0;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+
+  .video-controls {
+    padding-right: calc(16px + var(--safe-area-inset-right, 0px));
+    padding-bottom: calc(12px + var(--safe-area-inset-bottom, 0px));
+    padding-left: calc(16px + var(--safe-area-inset-left, 0px));
+  }
+}
+
 .video-container:hover .video-controls,
 .video-container:focus-within .video-controls {
   opacity: 1;

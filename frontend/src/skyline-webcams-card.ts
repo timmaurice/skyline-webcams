@@ -67,6 +67,7 @@ export class SkylineWebcamsCard extends LitElement implements LovelaceCard {
   @state() private _offline = false;
 
   @query('video') private _videoEl?: HTMLVideoElement;
+  @query('.video-container') private _containerEl?: HTMLElement;
 
   private _hls?: Hls;
   private _restartTimer?: number;
@@ -111,7 +112,8 @@ export class SkylineWebcamsCard extends LitElement implements LovelaceCard {
       this._intersectionObserver = new IntersectionObserver(
         (entries) => {
           const entry = entries[0];
-          const newIntersecting = entry.isIntersecting;
+          // Expanded, the video has left the card, which can slide out of view.
+          const newIntersecting = entry.isIntersecting || !!this._containerEl?.popover;
           if (this._isIntersecting !== newIntersecting) {
             this._isIntersecting = newIntersecting;
             this._updatePlaybackState();
@@ -546,8 +548,17 @@ export class SkylineWebcamsCard extends LitElement implements LovelaceCard {
 
   private async _toggleFullscreen(e: Event): Promise<void> {
     e.stopPropagation();
-    const container = this.shadowRoot?.querySelector('.video-container');
-    await toggleFullscreen(container);
+    await toggleFullscreen(this._containerEl);
+  }
+
+  private get _isFullscreen(): boolean {
+    return !!(document.fullscreenElement || this._containerEl?.popover);
+  }
+
+  // Escape closes the popover without the button.
+  private _handlePopoverToggle(e: ToggleEvent): void {
+    if (e.newState === 'closed') (e.currentTarget as HTMLElement).popover = null;
+    this.requestUpdate();
   }
 
   protected render(): TemplateResult | void {
@@ -629,6 +640,7 @@ export class SkylineWebcamsCard extends LitElement implements LovelaceCard {
           <div
             class="video-container ${this._offline ? 'offline' : ''}"
             style="aspect-ratio: ${this._config.aspect_ratio || '16/9'};"
+            @toggle=${this._handlePopoverToggle}
           >
             ${
               this._offline
@@ -718,19 +730,17 @@ export class SkylineWebcamsCard extends LitElement implements LovelaceCard {
                         class="control-btn"
                         @click=${this._toggleFullscreen}
                         aria-label="${
-                          document.fullscreenElement
+                          this._isFullscreen
                             ? localize(this.hass, 'card.exit_fullscreen')
                             : localize(this.hass, 'card.fullscreen')
                         }"
                         title="${
-                          document.fullscreenElement
+                          this._isFullscreen
                             ? localize(this.hass, 'card.exit_fullscreen')
                             : localize(this.hass, 'card.fullscreen')
                         }"
                       >
-                        <ha-icon
-                          icon="${document.fullscreenElement ? 'mdi:fullscreen-exit' : 'mdi:fullscreen'}"
-                        ></ha-icon>
+                        <ha-icon icon="${this._isFullscreen ? 'mdi:fullscreen-exit' : 'mdi:fullscreen'}"></ha-icon>
                       </button>
                     </div>
                   `
