@@ -15,9 +15,9 @@ import pytest
 from custom_components.skylinewebcams.camera import (
     SkylineWebcamsCamera,
     SkylineWebcamsHlsProxyView,
-    is_allowed_stream_url,
 )
 from custom_components.skylinewebcams.const import DOMAIN
+from custom_components.skylinewebcams.helpers import is_allowed_url
 
 STREAM_URL = "https://hd-auth.skylinewebcams.com/live.m3u8?a=token123"
 SEGMENT_URL = "https://hd-auth.skylinewebcams.com/segment1.ts?a=token123"
@@ -111,7 +111,7 @@ def make_request(path, query=None):
     ],
 )
 def test_allows_upstream_urls(url):
-    assert is_allowed_stream_url(url) is True
+    assert is_allowed_url(url) is True
 
 
 @pytest.mark.parametrize(
@@ -122,13 +122,16 @@ def test_allows_upstream_urls(url):
         "http://169.254.169.254/latest/meta-data/",
         "https://evil-skylinewebcams.com/a.ts",
         "https://skylinewebcams.com.evil.test/a.ts",
+        # An old substring check in the config flow let this one through.
+        "https://evil.example/?x=skylinewebcams.com",
+        "ftp://www.skylinewebcams.com/x",
         "file:///etc/passwd",
         "",
         None,
     ],
 )
 def test_rejects_foreign_urls(url):
-    assert is_allowed_stream_url(url) is False
+    assert is_allowed_url(url) is False
 
 
 def test_segment_token_is_stable_and_opaque():

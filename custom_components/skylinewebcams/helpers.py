@@ -15,7 +15,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 
-from .const import CONF_URL, DOMAIN
+from .const import ALLOWED_HOST, CONF_URL, DOMAIN
 
 if TYPE_CHECKING:
     from .camera import SkylineWebcamsCamera
@@ -24,6 +24,25 @@ _LOGGER = logging.getLogger(__name__)
 
 # The site serves the same camera under a language prefix, /en/..., /de/... .
 LANGUAGE_SEGMENT = re.compile(r"^[a-z]{2}$")
+
+
+def is_allowed_url(url: str | None) -> bool:
+    """Whether a URL points at SkylineWebcams over HTTP(S).
+
+    Checked before anything is fetched: the config flow is handed whatever the
+    user typed and the proxy whatever a playlist says, and both would be
+    fetched from inside the Home Assistant network.
+    """
+    if not url:
+        return False
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    return host == ALLOWED_HOST or host.endswith("." + ALLOWED_HOST)
 
 
 def device_info_for_entry(entry: ConfigEntry) -> DeviceInfo:

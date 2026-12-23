@@ -9,7 +9,7 @@ that the site's markup has changed and the parser has been adjusted to it: the
 tests then run against the pages as they are now. Review the diff before
 committing - it is the site's change, line by line - and run the suite.
 
-Needs network access and beautifulsoup4 and aiohttp (requirements_test.txt).
+Needs network access and the packages in requirements_test.txt.
 The files are formatted with prettier afterwards if it is installed, as
 `npm run check-format` wants them that way.
 """

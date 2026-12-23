@@ -14,10 +14,9 @@ import pathlib
 import aiohttp
 import pytest
 
-from custom_components.skylinewebcams import config_flow
+from custom_components.skylinewebcams import config_flow, scraper
 from custom_components.skylinewebcams.config_flow import (
     ConfigFlow,
-    is_webcam_url,
     unique_id_for_url,
     validate_input,
 )
@@ -76,35 +75,6 @@ def session(monkeypatch):
     fake = FakeSession()
     monkeypatch.setattr(config_flow, "async_get_clientsession", lambda hass: fake)
     return fake
-
-
-@pytest.mark.parametrize(
-    "url",
-    [
-        CAMERA_URL,
-        "http://skylinewebcams.com/en/webcam/x.html",
-        "https://hd-auth.skylinewebcams.com/live.m3u8",
-    ],
-)
-def test_accepts_the_upstream_site(url):
-    assert is_webcam_url(url) is True
-
-
-@pytest.mark.parametrize(
-    "url",
-    [
-        None,
-        "",
-        "http://192.168.1.1/",
-        # The old substring check let this one through - after fetching it.
-        "https://evil.example/?x=skylinewebcams.com",
-        "https://skylinewebcams.com.evil.example/webcam.html",
-        "file:///etc/passwd",
-        "ftp://www.skylinewebcams.com/x",
-    ],
-)
-def test_rejects_anything_else(url):
-    assert is_webcam_url(url) is False
 
 
 async def test_a_foreign_url_is_never_fetched(session):
@@ -173,7 +143,7 @@ async def test_a_hanging_request_gives_up(monkeypatch):
     monkeypatch.setattr(
         config_flow, "async_get_clientsession", lambda hass: HangingSession()
     )
-    monkeypatch.setattr(config_flow, "VALIDATE_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(scraper, "PAGE_TIMEOUT_SECONDS", 0.01)
 
     with pytest.raises(ValueError, match="cannot_connect"):
         await validate_input(FakeHass(), {CONF_URL: CAMERA_URL})

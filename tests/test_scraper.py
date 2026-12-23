@@ -18,11 +18,13 @@ The async cases run on pytest-asyncio in auto mode, configured in pytest.ini.
 
 from __future__ import annotations
 
+import asyncio
 import pathlib
 
 import aiohttp
 import pytest
 
+from custom_components.skylinewebcams import scraper as scraper_module
 from custom_components.skylinewebcams.scraper import (
     SkylineWebcamsParseError,
     SkylineWebcamsScraper,
@@ -69,6 +71,21 @@ def fixture(name: str) -> str:
 
 def scraper_for(text: str, language: str = "en") -> SkylineWebcamsScraper:
     return SkylineWebcamsScraper(FakeSession(text), language)
+
+
+async def test_a_site_that_stalls_is_given_up(monkeypatch):
+    """It used to take aiohttp's five minutes, with the browse step spinning."""
+
+    class Stalled(FakeResponse):
+        async def text(self) -> str:
+            await asyncio.sleep(3600)
+
+    session = FakeSession()
+    session.get = lambda url, headers=None: Stalled(200, "")
+    monkeypatch.setattr(scraper_module, "PAGE_TIMEOUT_SECONDS", 0.01)
+
+    async with asyncio.timeout(1):
+        assert await SkylineWebcamsScraper(session).get_structure() == {}
 
 
 async def test_the_directory_lists_continents_and_their_countries():

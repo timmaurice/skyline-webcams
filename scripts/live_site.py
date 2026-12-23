@@ -19,11 +19,9 @@ ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "tests" / "fixtures"
 sys.path.insert(0, str(ROOT))
 
+from custom_components.skylinewebcams.const import USER_AGENT  # noqa: E402
+
 BASE = "https://www.skylinewebcams.com"
-USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-)
 
 # fixture file -> the live page it is a trimmed copy of. The two webcam pages
 # are single webcams, so they can go away or change state: the offline one is

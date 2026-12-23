@@ -13,7 +13,6 @@ from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 
 from .const import DOMAIN, CONF_URL
 from .helpers import async_migrated_unique_id
-import homeassistant.helpers.config_validation as cv
 
 if TYPE_CHECKING:
     from .camera import SkylineWebcamsCamera

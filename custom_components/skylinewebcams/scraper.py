@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from urllib.parse import urljoin
 
+import aiohttp
 from bs4 import BeautifulSoup, Tag
+
+from .const import REFERER, USER_AGENT
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -14,6 +18,35 @@ _LOGGER = logging.getLogger(__name__)
 # the OFFLINE badge in it, so the layout around the player counts as well.
 # #webcam is from the layout before the 2026 redesign.
 CAMERA_PAGE_SELECTOR = "#live, #webcam, div.cam-main, div.thumb.player"
+
+PAGE_TIMEOUT_SECONDS = 20
+
+
+class PageStatusError(aiohttp.ClientError):
+    """The site answered, but not with the page."""
+
+    def __init__(self, status: int) -> None:
+        super().__init__(f"answered {status}")
+        self.status = status
+
+
+async def async_fetch_page(hass, session, url: str) -> tuple[str, BeautifulSoup]:
+    """Fetch a page of the site, return its text and the parsed document.
+
+    Raises PageStatusError for anything but a 200, and lets the client's own
+    errors and the timeout through. The parsing runs in an executor when there
+    is a `hass`: the pages run to hundreds of kilobytes, and html.parser would
+    stall the event loop.
+    """
+    headers = {"User-Agent": USER_AGENT, "Referer": REFERER}
+    async with asyncio.timeout(PAGE_TIMEOUT_SECONDS):
+        async with session.get(url, headers=headers) as response:
+            if response.status != 200:
+                raise PageStatusError(response.status)
+            text = await response.text()
+    if hass is None:
+        return text, BeautifulSoup(text, "html.parser")
+    return text, await hass.async_add_executor_job(BeautifulSoup, text, "html.parser")
 
 
 class SkylineWebcamsParseError(Exception):
@@ -42,30 +75,12 @@ class SkylineWebcamsScraper:
     async def _get_soup(self, url: str) -> BeautifulSoup | None:
         """Fetch page and return BeautifulSoup object."""
         try:
-            headers = {
-                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-            }
-            async with self.session.get(url, headers=headers) as response:
-                if response.status != 200:
-                    _LOGGER.error("Failed to fetch %s: %s", url, response.status)
-                    return None
-                text = await response.text()
-                return await self._parse(text)
+            _, soup = await async_fetch_page(self.hass, self.session, url)
         except Exception as err:
-            _LOGGER.error("Error fetching %s: %s", url, err)
+            # %r: a timeout has no message.
+            _LOGGER.error("Error fetching %s: %r", url, err)
             return None
-
-    async def _parse(self, text: str) -> BeautifulSoup:
-        """Parse HTML off the event loop where possible.
-
-        html.parser on a directory page of a few hundred kilobytes is slow
-        enough to stall the loop while a config flow is open.
-        """
-        if self.hass is None:
-            return BeautifulSoup(text, "html.parser")
-        return await self.hass.async_add_executor_job(
-            BeautifulSoup, text, "html.parser"
-        )
+        return soup
 
     def _absolute(self, href: str) -> str:
         return urljoin(self.base_url + "/", href)

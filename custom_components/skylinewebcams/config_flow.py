@@ -5,10 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from typing import Any
-from urllib.parse import urlparse
 
 import aiohttp
-from bs4 import BeautifulSoup
 import voluptuous as vol
 
 from homeassistant import config_entries
@@ -20,17 +18,16 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import DOMAIN, CONF_URL
-from .helpers import online_unique_id, unique_id_for_url
+from .helpers import is_allowed_url, online_unique_id, unique_id_for_url
 from .scraper import (
     CAMERA_PAGE_SELECTOR,
     SkylineWebcamsParseError,
     SkylineWebcamsScraper,
+    async_fetch_page,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
-ALLOWED_HOST = "skylinewebcams.com"
-VALIDATE_TIMEOUT_SECONDS = 15
 # What validate_input names an entry whose page has no heading.
 DEFAULT_TITLE = "Skyline Webcam"
 
@@ -41,60 +38,30 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
 )
 
 
-def is_webcam_url(url: str | None) -> bool:
-    """Whether a URL points at SkylineWebcams over HTTP(S).
-
-    Checked before anything is fetched: the previous substring test ran after
-    the request, so Home Assistant first fetched whatever host was typed, and
-    https://evil.example/?x=skylinewebcams.com passed it afterwards.
-    """
-    if not url:
-        return False
-    try:
-        parsed = urlparse(url)
-    except ValueError:
-        return False
-    if parsed.scheme not in ("http", "https"):
-        return False
-    host = (parsed.hostname or "").lower()
-    return host == ALLOWED_HOST or host.endswith("." + ALLOWED_HOST)
-
-
 async def validate_input(hass, data):
     """Validate the user input allows us to connect.
 
     Data has the keys from STEP_USER_DATA_SCHEMA with values provided by the user.
     """
     url = data[CONF_URL]
-    if not is_webcam_url(url):
+    if not is_allowed_url(url):
         raise ValueError("invalid_url")
 
-    session = async_get_clientsession(hass)
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    }
     try:
-        async with asyncio.timeout(VALIDATE_TIMEOUT_SECONDS):
-            async with session.get(url, headers=headers) as response:
-                if response.status != 200:
-                    raise ValueError("cannot_connect")
-                text = await response.text()
-
-        # Off the loop: the pages run to hundreds of kilobytes.
-        soup = await hass.async_add_executor_job(BeautifulSoup, text, "html.parser")
-        h1_tag = soup.find("h1")
-        # get_text, not .string: a heading with a child tag has no .string,
-        # which used to raise an AttributeError and show "unknown".
-        title = h1_tag.get_text(" ", strip=True) if h1_tag else ""
-        # The scraper's own test for a webcam's page. The host check alone let
-        # the home page and the country lists through, which became entries
-        # that could never play.
-        if soup.select_one(CAMERA_PAGE_SELECTOR) is None:
-            raise ValueError("not_a_webcam")
-        return {"title": title or DEFAULT_TITLE}
-
+        _, soup = await async_fetch_page(hass, async_get_clientsession(hass), url)
     except (aiohttp.ClientError, asyncio.TimeoutError):
         raise ValueError("cannot_connect")
+
+    # The scraper's own test for a webcam's page. The host check alone let the
+    # home page and the country lists through, which became entries that could
+    # never play.
+    if soup.select_one(CAMERA_PAGE_SELECTOR) is None:
+        raise ValueError("not_a_webcam")
+    h1_tag = soup.find("h1")
+    # get_text, not .string: a heading with a child tag has no .string, which
+    # used to raise an AttributeError and show "unknown".
+    title = h1_tag.get_text(" ", strip=True) if h1_tag else ""
+    return {"title": title or DEFAULT_TITLE}
 
 
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -113,7 +80,6 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         # used to abort the whole flow; with these the form can come back with
         # an error on it instead.
         self._last_browse_options: dict[str, str] | None = None
-        self._last_browse_url: str | None = None
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -509,7 +475,6 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         options = {item["url"]: item["name"] for item in items}
         self._last_browse_options = options
-        self._last_browse_url = target_url
 
         return self.async_show_form(
             step_id="browse",
