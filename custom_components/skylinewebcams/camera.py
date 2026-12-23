@@ -72,6 +72,11 @@ MAX_BACKOFF_FAILURES = 7
 # With the backoff above the third failure comes some 35 seconds after the
 # first.
 UNAVAILABLE_AFTER_FAILURES = 3
+# How long after a look at the page the proxy cannot ask for another one. A
+# stream that stays dead - a webcam blocked in this country, say - gets a new
+# URL from every scrape and is dead again on the next playlist reload, a few
+# seconds later.
+FORCE_AFTER_SECONDS = 30
 # The site's live playlist lists eight segments, so that is all a second viewer
 # can ask for. They go once no new one has come in for a while: nobody watches.
 SEGMENT_CACHE_SIZE = 8
@@ -265,17 +270,17 @@ class SkylineWebcamsHlsProxyView(HomeAssistantView):
                         # backoff as well as the cache: the URL we hold is
                         # provably dead, so serving it again is worse than
                         # scraping once more.
-                        target_url = await camera.get_fresh_stream_url(force=True)
+                        fresh_url = await camera.get_fresh_stream_url(force=True)
                         if camera.page_failing:
                             # What came back is the dead URL again, the page
                             # gave no new one.
                             camera.async_stream_failed()
-                            target_url = None
-                        if not target_url:
+                            fresh_url = None
+                        if not fresh_url:
                             return web.Response(
                                 status=502, text="Failed to fetch fresh stream URL"
                             )
-                        if not is_allowed_url(target_url):
+                        if not is_allowed_url(fresh_url):
                             _LOGGER.warning(
                                 "[%s] Refusing to proxy a URL outside %s",
                                 camera.log_name,
@@ -285,16 +290,18 @@ class SkylineWebcamsHlsProxyView(HomeAssistantView):
                                 status=403, text="Stream host not allowed"
                             )
 
-                        # Retry fetch
-                        async with session.get(
-                            target_url, headers=headers
-                        ) as retry_resp:
-                            if retry_resp.status != 200:
-                                return web.Response(
-                                    status=retry_resp.status,
-                                    text="Proxy retry fetch failed",
-                                )
-                            text = await retry_resp.text()
+                        # The same URL again has the same answer again.
+                        if fresh_url != target_url:
+                            target_url = fresh_url
+                            async with session.get(
+                                target_url, headers=headers
+                            ) as retry_resp:
+                                if retry_resp.status != 200:
+                                    return web.Response(
+                                        status=retry_resp.status,
+                                        text="Proxy retry fetch failed",
+                                    )
+                                text = await retry_resp.text()
                     rewritten_lines = []
                     from urllib.parse import urljoin
 
@@ -410,6 +417,8 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
         # fetched" - which is exactly how a CI runner differs from a laptop that
         # has been up for days.
         self._last_update = float("-inf")
+        # When the page was last asked, whatever came of it.
+        self._last_fetch = float("-inf")
         # Bumped whenever a scrape replaces the URL, and whenever one runs at
         # all. Together they tell a caller waiting on the lock whether what it
         # would ask for has already happened.
@@ -421,6 +430,8 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
         # a network error - as opposed to a page that answered without a
         # stream on it. What decides availability, see _handle_fetch_error.
         self._page_failures = 0
+        # Whether the last of those was a 404: the webcam is gone from the site.
+        self._page_missing = False
         # One scrape at a time per camera. Startup asks for the stream URL from
         # several directions at once, and without this each of them opened its
         # own request to the same page.
@@ -685,7 +696,9 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
 
         `force` skips both the cache and the backoff. The caller uses it when it
         has proof the cached URL is dead - handing that same URL back would only
-        buy another failed fetch.
+        buy another failed fetch. Within FORCE_AFTER_SECONDS of the last look at
+        the page it is ignored: a stream that is dead again already will not
+        come back with another new URL.
 
         A forced caller is still coalesced with everyone else waiting on the
         lock: what it must not be served is the entry it has just proved dead,
@@ -694,6 +707,10 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
         its question as well as its own request would have, so the site is
         asked once no matter how many viewers a token expires under.
         """
+        now = asyncio.get_event_loop().time()
+        if force and now - self._last_fetch < FORCE_AFTER_SECONDS:
+            force = False
+
         # Taken before queueing on the lock, so "after" means after this
         # caller asked, not after it got to the front of the queue.
         seen = (self._stream_version, self._fetch_attempts)
@@ -740,6 +757,7 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
             # Counted even when the scrape raised: the callers behind us asked
             # for a fetch, and a fetch is what happened.
             self._fetch_attempts += 1
+            self._last_fetch = asyncio.get_event_loop().time()
 
         if url:
             self._stream_url = url
@@ -779,6 +797,10 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
                 FETCH_BACKOFF_BASE_SECONDS * 2 ** (self._fetch_failures - 1),
                 FETCH_BACKOFF_MAX_SECONDS,
             )
+            if self._page_missing and self._page_failures >= UNAVAILABLE_AFTER_FAILURES:
+                # No outage: the webcam was taken off the site, most likely for
+                # good. Still looked for, in case it returns.
+                delay = OFFLINE_RETRY_SECONDS
             self._retry_not_before = asyncio.get_event_loop().time() + delay
             _LOGGER.debug(
                 "[%s] Stream URL fetch failed %d time(s), next attempt in %ds",
@@ -837,7 +859,8 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
             self._cancel_recheck = None
             # Forced: this is the look the backoff was waiting for, and the
             # timer and the window it closes need not agree to the millisecond.
-            await self.get_fresh_stream_url(force=True)
+            async with self._fetch_lock:
+                await self._fetch_and_cache(force=True)
 
         self._cancel_recheck = async_call_later(self.hass, delay, _async_recheck)
 
@@ -889,6 +912,7 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
             "[%s] Fetching fresh stream URL from %s", self.log_name, self._url
         )
 
+        self._page_missing = False
         try:
             text, soup = await async_fetch_page(
                 self.hass, self.get_session(), self._url
@@ -964,6 +988,7 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
             return f"https://hd-auth.skylinewebcams.com/{stream_path}"
 
         except PageStatusError as err:
+            self._page_missing = err.status == 404
             return self._handle_fetch_error("[%s] Webcam page answered %s", err.status)
         except (aiohttp.ClientError, asyncio.TimeoutError) as err:
             return self._handle_fetch_error(

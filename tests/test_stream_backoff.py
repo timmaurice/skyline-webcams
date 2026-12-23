@@ -126,6 +126,7 @@ async def test_forced_refresh_ignores_the_backoff():
     assert await camera.get_fresh_stream_url() == STREAM_URL
     assert len(calls) == 1  # the window held
 
+    camera._last_fetch = float("-inf")  # not right after the last look
     count_fetches(camera, STREAM_URL + "&fresh=1")
     assert await camera.get_fresh_stream_url(force=True) == STREAM_URL + "&fresh=1"
 

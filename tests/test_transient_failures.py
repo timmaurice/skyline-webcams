@@ -24,6 +24,7 @@ from pytest_homeassistant.common import async_fire_time_changed
 
 from custom_components.skylinewebcams.camera import (
     FETCH_BACKOFF_MAX_SECONDS,
+    OFFLINE_RETRY_SECONDS,
     UNAVAILABLE_AFTER_FAILURES,
     SkylineWebcamsHlsProxyView,
 )
@@ -95,7 +96,9 @@ async def entry(hass, stand_ins, site):
 
 
 async def look_again(hass, entry) -> str | None:
-    url = await entry.runtime_data.camera.get_fresh_stream_url(force=True)
+    camera = entry.runtime_data.camera
+    camera._last_fetch = float("-inf")  # not right after the last look
+    url = await camera.get_fresh_stream_url(force=True)
     await hass.async_block_till_done()
     return url
 
@@ -178,6 +181,25 @@ async def test_an_unavailable_camera_recovers_by_itself(hass, entry, site):
     assert hass.states.get(CAMERA).state == "streaming"
     assert hass.states.get(SENSOR).state == STATE_ON
     assert entry.runtime_data.camera._fetch_failures == 0
+
+
+async def test_a_webcam_that_is_gone_is_looked_for_less_often(hass, entry, site):
+    """A 404 that stays is no outage, but the webcam may still come back."""
+    site.page_status = 404
+    for _ in range(UNAVAILABLE_AFTER_FAILURES):
+        await look_again(hass, entry)
+    requests = site.page_requests
+
+    await fire_the_scheduled_look(hass)
+    assert site.page_requests == requests
+
+    site.page_status = 200
+    async_fire_time_changed(
+        hass, dt_util.utcnow() + timedelta(seconds=OFFLINE_RETRY_SECONDS + 1)
+    )
+    await hass.async_block_till_done()
+    assert site.page_requests == requests + 1
+    assert hass.states.get(CAMERA).state == "streaming"
 
 
 async def test_without_a_stream_url_a_failure_is_unavailable_at_once(
