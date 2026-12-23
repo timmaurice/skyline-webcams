@@ -228,6 +228,50 @@ describe('skyline-webcams-card', () => {
     }).not.toThrow();
   });
 
+  it('fills the page with a popover where elements have no fullscreen', async () => {
+    el.setConfig(cardConfig({ entity: 'camera.test_cam' }));
+    el.hass = mockHass({
+      states: {
+        'camera.test_cam': {
+          state: 'idle',
+          attributes: { friendly_name: 'Test Cam', source: 'http://example.com' },
+        },
+      },
+      callWS: () => Promise.resolve({ url: '/api/mock' }),
+    });
+    await el.updateComplete;
+
+    const container = el.shadowRoot?.querySelector('.video-container') as HTMLElement;
+    const button = el.shadowRoot?.querySelector('.control-btn:last-of-type') as HTMLButtonElement;
+    const icon = () => button.querySelector('ha-icon')?.getAttribute('icon');
+    const showPopover = vi.fn();
+    // jsdom has no popovers, the apps have no requestFullscreen
+    Object.assign(container, { requestFullscreen: undefined, showPopover, popover: null });
+    const toggled = async (newState: string) => {
+      container.dispatchEvent(Object.assign(new Event('toggle'), { newState }));
+      await el.updateComplete;
+    };
+
+    button.click();
+    await toggled('open');
+    expect(showPopover).toHaveBeenCalledOnce();
+    expect(container.popover).toBe('auto');
+    expect(icon()).toBe('mdi:fullscreen-exit');
+
+    button.click();
+    await toggled('closed');
+    expect(showPopover).toHaveBeenCalledOnce();
+    expect(container.popover).toBeNull();
+    expect(icon()).toBe('mdi:fullscreen');
+
+    // Escape: the browser closes it, the card only hears about it
+    button.click();
+    await toggled('open');
+    await toggled('closed');
+    expect(container.popover).toBeNull();
+    expect(icon()).toBe('mdi:fullscreen');
+  });
+
   it('shows an unavailable state instead of a black area when the camera goes unavailable', async () => {
     el.setConfig(cardConfig({ entity: 'camera.test_cam' }));
     // Home Assistant strips the attributes of an unavailable entity, so proxy_token is gone.

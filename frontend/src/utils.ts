@@ -43,16 +43,26 @@ export const togglePiP = async (video: HTMLVideoElement | undefined | null): Pro
 
 /**
  * Toggles Fullscreen mode for a container element.
+ *
+ * The Home Assistant apps for iPhone, iPad and Mac, and Safari on iPhone, have
+ * no `requestFullscreen` for elements. There the container becomes a popover
+ * instead: the top layer lets it fill the page out of any clipped card. The
+ * `popover` property is only set while it is open.
  * @param container The HTMLElement to toggle fullscreen for.
  */
-export const toggleFullscreen = async (container: Element | undefined | null): Promise<void> => {
+export const toggleFullscreen = async (container: HTMLElement | undefined | null): Promise<void> => {
   if (!container) return;
 
   try {
     if (document.fullscreenElement === container) {
       await document.exitFullscreen();
-    } else {
+    } else if (container.popover) {
+      container.popover = null;
+    } else if (typeof container.requestFullscreen === 'function') {
       await container.requestFullscreen();
+    } else {
+      container.popover = 'auto';
+      container.showPopover();
     }
   } catch (err) {
     console.error('skyline-webcams-card: failed to toggle Fullscreen', err);
