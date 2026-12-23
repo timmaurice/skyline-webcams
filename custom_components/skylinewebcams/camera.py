@@ -77,6 +77,9 @@ UNAVAILABLE_AFTER_FAILURES = 3
 # URL from every scrape and is dead again on the next playlist reload, a few
 # seconds later.
 FORCE_AFTER_SECONDS = 30
+# How long a still image is handed out again. Dashboards ask for one every ten
+# seconds each, and each one costs an ffmpeg run on the upstream stream.
+STILL_IMAGE_SECONDS = 30
 # The site's live playlist lists eight segments, so that is all a second viewer
 # can ask for. They go once no new one has come in for a while: nobody watches.
 SEGMENT_CACHE_SIZE = 8
@@ -457,6 +460,9 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
         self._session = None
         self._ts_cache = OrderedDict()
         self._ts_cleanup: asyncio.TimerHandle | None = None
+        self._image: bytes | None = None
+        self._image_time = float("-inf")
+        self._image_lock = asyncio.Lock()
         # Segment URLs the proxy itself handed out, keyed by an opaque token.
         # The proxy never fetches a URL that is not in here.
         self._segment_urls: OrderedDict[str, str] = OrderedDict()
@@ -633,7 +639,20 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
-        """Return a still image response directly using the stream or fallback to page poster."""
+        """Return a still image, a recent one if there is one.
+
+        Always in full size, so that everyone can share it: core scales it down
+        to what was asked for.
+        """
+        async with self._image_lock:
+            now = asyncio.get_running_loop().time()
+            if now - self._image_time >= STILL_IMAGE_SECONDS:
+                self._image = await self._async_take_image()
+                self._image_time = asyncio.get_running_loop().time()
+            return self._image
+
+    async def _async_take_image(self) -> bytes | None:
+        """Take an image from the stream, or fall back to the page's poster."""
         # Also reads the page, which is where the poster fallback comes from.
         url = await self.get_fresh_stream_url()
         if url:
@@ -643,8 +662,6 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
                     # Input options, ahead of -i: ha-ffmpeg puts extra_cmd after
                     # -i, where the headers are output options and never sent.
                     f"{self.ffmpeg_arguments} -i {shlex.quote(url)}",
-                    width=width,
-                    height=height,
                 )
                 if image_bytes:
                     return image_bytes

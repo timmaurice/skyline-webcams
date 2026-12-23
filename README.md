@@ -168,6 +168,7 @@ This integration includes a dedicated custom Lovelace card: `custom:skyline-webc
 - **Overlay Controls**: Interactive control bar (Play/Pause, Picture-in-Picture, Fullscreen) that fades in smoothly on hover.
 - **Viewport Pausing (IntersectionObserver)**: Automatically pauses playback and detaches Hls.js when the card is scrolled out of the viewport or the tab is hidden, optimizing network usage and CPU.
 - **Backend LRU Chunk Cache**: The backend proxy keeps the last eight `.ts` video chunks in an LRU cache on the event loop, speeding up card startup and reducing upstream requests when several views play the same camera. The cache is emptied a minute after the last viewer has gone.
+- **Shared Still Images**: A still image is taken from the stream at most every 30 seconds per camera and shared by everyone who asks, so a picture card or a snapshot can be up to 30 seconds old.
 
 #### Card Configuration
 
