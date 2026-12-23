@@ -70,6 +70,12 @@ class FakeSession:
         return response
 
 
+async def forced(camera):
+    """What the proxy asks for with a dead URL, some time after the last look."""
+    camera._last_fetch = float("-inf")
+    return await camera.get_fresh_stream_url(force=True)
+
+
 def make_camera(session, hass=None):
     camera = SkylineWebcamsCamera(
         hass=hass or FakeHass(),
@@ -121,8 +127,8 @@ async def test_repeated_failures_are_logged_once_at_error(caplog):
     with caplog.at_level(logging.DEBUG):
         await camera.get_fresh_stream_url()
         # force, so the backoff does not swallow the second attempt
-        await camera.get_fresh_stream_url(force=True)
-        await camera.get_fresh_stream_url(force=True)
+        await forced(camera)
+        await forced(camera)
 
     errors = [r for r in caplog.records if r.levelno == logging.ERROR]
     debugs = [
@@ -141,7 +147,7 @@ async def test_recovery_is_logged_once_at_info(caplog):
 
     with caplog.at_level(logging.DEBUG):
         await camera.get_fresh_stream_url()
-        await camera.get_fresh_stream_url(force=True)
+        await forced(camera)
 
     infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
     assert any("reachable again" in message for message in infos)
@@ -154,7 +160,7 @@ async def test_a_non_200_page_is_logged_like_a_network_error(caplog):
 
     with caplog.at_level(logging.DEBUG):
         await camera.get_fresh_stream_url()
-        await camera.get_fresh_stream_url(force=True)
+        await forced(camera)
 
     errors = [r for r in caplog.records if r.levelno == logging.ERROR]
     assert len(errors) == 1
@@ -168,7 +174,7 @@ async def test_cached_url_is_served_without_a_request(force):
     camera = make_camera(session)
 
     await camera.get_fresh_stream_url()
-    await camera.get_fresh_stream_url(force=force)
+    await (forced(camera) if force else camera.get_fresh_stream_url())
 
     assert session.requests == (2 if force else 1)
 
@@ -186,9 +192,7 @@ async def test_concurrent_forced_callers_share_a_single_scrape():
     await camera.get_fresh_stream_url()  # the URL the viewers are holding
     assert session.requests == 1
 
-    urls = await asyncio.gather(
-        *[camera.get_fresh_stream_url(force=True) for _ in range(6)]
-    )
+    urls = await asyncio.gather(*[forced(camera) for _ in range(6)])
 
     assert session.requests == 2
     assert set(urls) == {"https://hd-auth.skylinewebcams.com/live.m3u8?a=token123"}
@@ -202,7 +206,7 @@ async def test_concurrent_forced_callers_share_a_failed_scrape_too():
     camera = make_camera(session)
 
     await camera.get_fresh_stream_url()
-    await asyncio.gather(*[camera.get_fresh_stream_url(force=True) for _ in range(6)])
+    await asyncio.gather(*[forced(camera) for _ in range(6)])
 
     assert session.requests == 2
 
@@ -213,8 +217,8 @@ async def test_a_forced_caller_is_never_served_the_entry_it_asked_about():
     camera = make_camera(session)
 
     await camera.get_fresh_stream_url()
-    await camera.get_fresh_stream_url(force=True)
-    await camera.get_fresh_stream_url(force=True)
+    await forced(camera)
+    await forced(camera)
 
     assert session.requests == 3
 
@@ -234,7 +238,7 @@ async def test_an_unexpected_error_arms_the_backoff_and_is_logged_once(caplog):
         assert camera._attr_available is False
         assert camera._fetch_lock.locked() is False
 
-        assert await camera.get_fresh_stream_url(force=True) is None
+        assert await forced(camera) is None
 
     errors = [r for r in caplog.records if r.levelno == logging.ERROR]
     debugs = [

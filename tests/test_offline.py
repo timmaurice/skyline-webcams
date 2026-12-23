@@ -159,7 +159,9 @@ async def entry(hass, stand_ins, site):
 
 async def look_again(hass, entry) -> str | None:
     """What a proxy request that proves the old URL dead would do."""
-    url = await entry.runtime_data.camera.get_fresh_stream_url(force=True)
+    camera = entry.runtime_data.camera
+    camera._last_fetch = float("-inf")  # not right after the last look
+    url = await camera.get_fresh_stream_url(force=True)
     await hass.async_block_till_done()
     return url
 

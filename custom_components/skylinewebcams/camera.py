@@ -32,12 +32,20 @@ from homeassistant.util.network import normalize_url
 import voluptuous as vol
 
 from . import SkylineConfigEntry
-from .const import DOMAIN, OFFLINE_RETRY_SECONDS
+from .const import (
+    ALLOWED_HOST,
+    DOMAIN,
+    OFFLINE_RETRY_SECONDS,
+    REFERER,
+    USER_AGENT,
+)
 from .helpers import (
     async_camera_for_proxy_token,
     async_migrated_unique_id,
     device_info_for_entry,
+    is_allowed_url,
 )
+from .scraper import PageStatusError, async_fetch_page
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -48,8 +56,6 @@ _LOGGER = logging.getLogger(__name__)
 # actions (snapshot, record) wait for another's scrape: the YAML cameras share
 # one platform, and with it one semaphore.
 PARALLEL_UPDATES = 0
-
-ALLOWED_STREAM_HOST = "skylinewebcams.com"
 
 # Backoff for the scraper, so a camera whose page is down does not get scraped
 # again on every single proxy request. While the backoff runs, the cached URL is
@@ -66,25 +72,18 @@ MAX_BACKOFF_FAILURES = 7
 # With the backoff above the third failure comes some 35 seconds after the
 # first.
 UNAVAILABLE_AFTER_FAILURES = 3
-
-
-def is_allowed_stream_url(url: str | None) -> bool:
-    """Check that a URL points at SkylineWebcams over HTTP(S).
-
-    The proxy fetches this URL from inside the Home Assistant network, so
-    anything that is not the upstream site must be rejected before a request
-    is made.
-    """
-    if not url:
-        return False
-    try:
-        parsed = urlparse(url)
-    except ValueError:
-        return False
-    if parsed.scheme not in ("http", "https"):
-        return False
-    host = (parsed.hostname or "").lower()
-    return host == ALLOWED_STREAM_HOST or host.endswith("." + ALLOWED_STREAM_HOST)
+# How long after a look at the page the proxy cannot ask for another one. A
+# stream that stays dead - a webcam blocked in this country, say - gets a new
+# URL from every scrape and is dead again on the next playlist reload, a few
+# seconds later.
+FORCE_AFTER_SECONDS = 30
+# How long a still image is handed out again. Dashboards ask for one every ten
+# seconds each, and each one costs an ffmpeg run on the upstream stream.
+STILL_IMAGE_SECONDS = 30
+# The site's live playlist lists eight segments, so that is all a second viewer
+# can ask for. They go once no new one has come in for a while: nobody watches.
+SEGMENT_CACHE_SIZE = 8
+SEGMENT_CACHE_SECONDS = 60
 
 
 def local_server_url(hass: HomeAssistant) -> str | None:
@@ -221,19 +220,15 @@ class SkylineWebcamsHlsProxyView(HomeAssistantView):
             if not target_url:
                 return web.Response(status=502, text="Failed to fetch stream URL")
 
-        if not is_allowed_stream_url(target_url):
+        if not is_allowed_url(target_url):
             _LOGGER.warning(
                 "[%s] Refusing to proxy a URL outside %s",
                 camera.log_name,
-                ALLOWED_STREAM_HOST,
+                ALLOWED_HOST,
             )
             return web.Response(status=403, text="Stream host not allowed")
 
-        is_ts_request = request.path.endswith(".ts") or (
-            target_url and ".ts" in target_url
-        )
-
-        if is_ts_request and target_url:
+        if segment_token:
             cached_data = camera.get_cached_ts(target_url)
             if cached_data:
                 content_type, body_bytes = cached_data
@@ -250,8 +245,8 @@ class SkylineWebcamsHlsProxyView(HomeAssistantView):
                 )
 
         headers = {
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
-            "Referer": "https://www.skylinewebcams.com/",
+            "User-Agent": USER_AGENT,
+            "Referer": REFERER,
             "Accept": "*/*",
         }
 
@@ -266,7 +261,9 @@ class SkylineWebcamsHlsProxyView(HomeAssistantView):
 
                 content_type = resp.headers.get("Content-Type", "")
 
-                if "mpegurl" in content_type.lower() or target_url.endswith(".m3u8"):
+                if "mpegurl" in content_type.lower() or urlparse(
+                    target_url
+                ).path.endswith(".m3u8"):
                     # Rewrite the M3U8 playlist
                     text = await resp.text()
 
@@ -276,36 +273,38 @@ class SkylineWebcamsHlsProxyView(HomeAssistantView):
                         # backoff as well as the cache: the URL we hold is
                         # provably dead, so serving it again is worse than
                         # scraping once more.
-                        target_url = await camera.get_fresh_stream_url(force=True)
+                        fresh_url = await camera.get_fresh_stream_url(force=True)
                         if camera.page_failing:
                             # What came back is the dead URL again, the page
                             # gave no new one.
                             camera.async_stream_failed()
-                            target_url = None
-                        if not target_url:
+                            fresh_url = None
+                        if not fresh_url:
                             return web.Response(
                                 status=502, text="Failed to fetch fresh stream URL"
                             )
-                        if not is_allowed_stream_url(target_url):
+                        if not is_allowed_url(fresh_url):
                             _LOGGER.warning(
                                 "[%s] Refusing to proxy a URL outside %s",
                                 camera.log_name,
-                                ALLOWED_STREAM_HOST,
+                                ALLOWED_HOST,
                             )
                             return web.Response(
                                 status=403, text="Stream host not allowed"
                             )
 
-                        # Retry fetch
-                        async with session.get(
-                            target_url, headers=headers
-                        ) as retry_resp:
-                            if retry_resp.status != 200:
-                                return web.Response(
-                                    status=retry_resp.status,
-                                    text="Proxy retry fetch failed",
-                                )
-                            text = await retry_resp.text()
+                        # The same URL again has the same answer again.
+                        if fresh_url != target_url:
+                            target_url = fresh_url
+                            async with session.get(
+                                target_url, headers=headers
+                            ) as retry_resp:
+                                if retry_resp.status != 200:
+                                    return web.Response(
+                                        status=retry_resp.status,
+                                        text="Proxy retry fetch failed",
+                                    )
+                                text = await retry_resp.text()
                     rewritten_lines = []
                     from urllib.parse import urljoin
 
@@ -317,11 +316,11 @@ class SkylineWebcamsHlsProxyView(HomeAssistantView):
                             parsed_chunk = urlparse(chunk_url)
                             if not parsed_chunk.query and parsed_target.query:
                                 chunk_url = f"{chunk_url}?{parsed_target.query}"
-                            if not is_allowed_stream_url(chunk_url):
+                            if not is_allowed_url(chunk_url):
                                 _LOGGER.warning(
                                     "[%s] Dropping playlist entry outside %s",
                                     camera.log_name,
-                                    ALLOWED_STREAM_HOST,
+                                    ALLOWED_HOST,
                                 )
                                 # Drop the tags that belong to the segment too,
                                 # so no dangling #EXTINF is left behind.
@@ -347,38 +346,20 @@ class SkylineWebcamsHlsProxyView(HomeAssistantView):
                         content_type="application/vnd.apple.mpegurl",
                         headers={"Access-Control-Allow-Origin": "*"},
                     )
-                else:
-                    if is_ts_request and target_url:
-                        body_bytes = await resp.read()
-                        camera.put_cached_ts(target_url, content_type, body_bytes)
-                        return web.Response(
-                            body=body_bytes,
-                            headers={
-                                "Content-Type": content_type,
-                                "Access-Control-Allow-Origin": "*",
-                                "Cache-Control": "public, max-age=3600",
-                            },
-                        )
 
-                    # Stream the binary data incrementally
-                    headers = {
+                body_bytes = await resp.read()
+                camera.put_cached_ts(target_url, content_type, body_bytes)
+                return web.Response(
+                    body=body_bytes,
+                    headers={
                         "Content-Type": content_type,
                         "Access-Control-Allow-Origin": "*",
                         "Cache-Control": "public, max-age=3600",
-                    }
-                    if "Content-Length" in resp.headers:
-                        headers["Content-Length"] = resp.headers["Content-Length"]
-
-                    response = web.StreamResponse(
-                        status=200, reason="OK", headers=headers
-                    )
-                    await response.prepare(request)
-
-                    async for chunk in resp.content.iter_chunked(4096):
-                        await response.write(chunk)
-
-                    await response.write_eof()
-                    return response
+                    },
+                )
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            _LOGGER.warning("[%s] The stream did not answer: %r", camera.log_name, err)
+            return web.Response(status=502, text="Proxy fetch failed")
         except Exception:
             _LOGGER.exception("[%s] Error while proxying the stream", camera.log_name)
             return web.Response(status=502, text="Proxy error")
@@ -439,6 +420,8 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
         # fetched" - which is exactly how a CI runner differs from a laptop that
         # has been up for days.
         self._last_update = float("-inf")
+        # When the page was last asked, whatever came of it.
+        self._last_fetch = float("-inf")
         # Bumped whenever a scrape replaces the URL, and whenever one runs at
         # all. Together they tell a caller waiting on the lock whether what it
         # would ask for has already happened.
@@ -450,6 +433,8 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
         # a network error - as opposed to a page that answered without a
         # stream on it. What decides availability, see _handle_fetch_error.
         self._page_failures = 0
+        # Whether the last of those was a 404: the webcam is gone from the site.
+        self._page_missing = False
         # One scrape at a time per camera. Startup asks for the stream URL from
         # several directions at once, and without this each of them opened its
         # own request to the same page.
@@ -474,7 +459,10 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
         self._attr_available = True
         self._session = None
         self._ts_cache = OrderedDict()
-        self._ts_cache_capacity = 15
+        self._ts_cleanup: asyncio.TimerHandle | None = None
+        self._image: bytes | None = None
+        self._image_time = float("-inf")
+        self._image_lock = asyncio.Lock()
         # Segment URLs the proxy itself handed out, keyed by an opaque token.
         # The proxy never fetches a URL that is not in here.
         self._segment_urls: OrderedDict[str, str] = OrderedDict()
@@ -488,7 +476,11 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
 
     def get_session(self):
         if not self._session:
-            self._session = async_create_clientsession(self.hass)
+            # A stalled upstream is given up after seconds, a slow one is not.
+            self._session = async_create_clientsession(
+                self.hass,
+                timeout=aiohttp.ClientTimeout(connect=10, sock_read=10),
+            )
         return self._session
 
     def register_segment_url(self, url: str) -> str:
@@ -526,8 +518,16 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
         if url in self._ts_cache:
             self._ts_cache.move_to_end(url)
         self._ts_cache[url] = (content_type, data)
-        if len(self._ts_cache) > self._ts_cache_capacity:
+        if len(self._ts_cache) > SEGMENT_CACHE_SIZE:
             self._ts_cache.popitem(last=False)
+        self._cancel_ts_cleanup()
+        self._ts_cleanup = asyncio.get_running_loop().call_later(
+            SEGMENT_CACHE_SECONDS, self._ts_cache.clear
+        )
+
+    def _cancel_ts_cleanup(self) -> None:
+        if self._ts_cleanup is not None:
+            self._ts_cleanup.cancel()
 
     async def async_added_to_hass(self) -> None:
         """Run when entity is added to hass."""
@@ -550,6 +550,7 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
         # removed is not streamed from any more - its entry may well still be
         # loaded, when only the entity was deleted.
         self._async_cancel_recheck()
+        self._cancel_ts_cleanup()
         entry = self.platform.config_entry if self.platform else None
         if entry is None:
             self.hass.data.get(DOMAIN, {}).pop(self._entry_id, None)
@@ -633,12 +634,25 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
     @property
     def ffmpeg_arguments(self) -> str:
         """Return the arguments to be used for FFmpeg (for static images)."""
-        return '-user_agent "Mozilla/5.0" -referer "https://www.skylinewebcams.com/"'
+        return f'-user_agent "{USER_AGENT}" -referer "{REFERER}"'
 
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
-        """Return a still image response directly using the stream or fallback to page poster."""
+        """Return a still image, a recent one if there is one.
+
+        Always in full size, so that everyone can share it: core scales it down
+        to what was asked for.
+        """
+        async with self._image_lock:
+            now = asyncio.get_running_loop().time()
+            if now - self._image_time >= STILL_IMAGE_SECONDS:
+                self._image = await self._async_take_image()
+                self._image_time = asyncio.get_running_loop().time()
+            return self._image
+
+    async def _async_take_image(self) -> bytes | None:
+        """Take an image from the stream, or fall back to the page's poster."""
         # Also reads the page, which is where the poster fallback comes from.
         url = await self.get_fresh_stream_url()
         if url:
@@ -648,8 +662,6 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
                     # Input options, ahead of -i: ha-ffmpeg puts extra_cmd after
                     # -i, where the headers are output options and never sent.
                     f"{self.ffmpeg_arguments} -i {shlex.quote(url)}",
-                    width=width,
-                    height=height,
                 )
                 if image_bytes:
                     return image_bytes
@@ -701,7 +713,9 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
 
         `force` skips both the cache and the backoff. The caller uses it when it
         has proof the cached URL is dead - handing that same URL back would only
-        buy another failed fetch.
+        buy another failed fetch. Within FORCE_AFTER_SECONDS of the last look at
+        the page it is ignored: a stream that is dead again already will not
+        come back with another new URL.
 
         A forced caller is still coalesced with everyone else waiting on the
         lock: what it must not be served is the entry it has just proved dead,
@@ -710,6 +724,10 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
         its question as well as its own request would have, so the site is
         asked once no matter how many viewers a token expires under.
         """
+        now = asyncio.get_event_loop().time()
+        if force and now - self._last_fetch < FORCE_AFTER_SECONDS:
+            force = False
+
         # Taken before queueing on the lock, so "after" means after this
         # caller asked, not after it got to the front of the queue.
         seen = (self._stream_version, self._fetch_attempts)
@@ -756,6 +774,7 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
             # Counted even when the scrape raised: the callers behind us asked
             # for a fetch, and a fetch is what happened.
             self._fetch_attempts += 1
+            self._last_fetch = asyncio.get_event_loop().time()
 
         if url:
             self._stream_url = url
@@ -795,6 +814,10 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
                 FETCH_BACKOFF_BASE_SECONDS * 2 ** (self._fetch_failures - 1),
                 FETCH_BACKOFF_MAX_SECONDS,
             )
+            if self._page_missing and self._page_failures >= UNAVAILABLE_AFTER_FAILURES:
+                # No outage: the webcam was taken off the site, most likely for
+                # good. Still looked for, in case it returns.
+                delay = OFFLINE_RETRY_SECONDS
             self._retry_not_before = asyncio.get_event_loop().time() + delay
             _LOGGER.debug(
                 "[%s] Stream URL fetch failed %d time(s), next attempt in %ds",
@@ -853,7 +876,8 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
             self._cancel_recheck = None
             # Forced: this is the look the backoff was waiting for, and the
             # timer and the window it closes need not agree to the millisecond.
-            await self.get_fresh_stream_url(force=True)
+            async with self._fetch_lock:
+                await self._fetch_and_cache(force=True)
 
         self._cancel_recheck = async_call_later(self.hass, delay, _async_recheck)
 
@@ -905,96 +929,84 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
             "[%s] Fetching fresh stream URL from %s", self.log_name, self._url
         )
 
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "Referer": "https://www.skylinewebcams.com/",
-        }
-
+        self._page_missing = False
         try:
-            session = self.get_session()
-            async with asyncio.timeout(20):
-                async with session.get(self._url, headers=headers) as response:
-                    if response.status != 200:
-                        return self._handle_fetch_error(
-                            "[%s] Webcam page answered %s", response.status
-                        )
+            text, soup = await async_fetch_page(
+                self.hass, self.get_session(), self._url
+            )
+            self._page_failures = 0
+            self._attr_available = True
 
-                    self._page_failures = 0
-                    self._attr_available = True
-                    text = await response.text()
-                    soup = await self._parse_html(text)
+            # Extract metadata
+            if h2 := soup.find("h2"):
+                self._additional_attributes["description"] = h2.get_text(strip=True)
 
-                    # Extract metadata
-                    if h2 := soup.find("h2"):
-                        self._additional_attributes["description"] = h2.get_text(
-                            strip=True
-                        )
+            if og_img := soup.find("meta", attrs={"property": "og:image"}):
+                self._additional_attributes["poster"] = og_img.get("content")
 
-                    if og_img := soup.find("meta", attrs={"property": "og:image"}):
-                        self._additional_attributes["poster"] = og_img.get("content")
+            # The redesigned page lists country, region and place as
+            # links in nav.crumbs; the old one had ol.breadcrumb whose
+            # first item is the site root ("Live Cams").
+            if crumbs := soup.select_one("nav.crumbs"):
+                names = [a.get_text(strip=True) for a in crumbs.find_all("a")]
+            elif breadcrumb := soup.find("ol", class_="breadcrumb"):
+                names = [
+                    li.get_text(strip=True) for li in breadcrumb.find_all("li")[1:]
+                ]
+            else:
+                names = []
+            for key, name in zip(("country", "region", "place"), names):
+                self._additional_attributes[key] = name
 
-                    # The redesigned page lists country, region and place as
-                    # links in nav.crumbs; the old one had ol.breadcrumb whose
-                    # first item is the site root ("Live Cams").
-                    if crumbs := soup.select_one("nav.crumbs"):
-                        names = [a.get_text(strip=True) for a in crumbs.find_all("a")]
-                    elif breadcrumb := soup.find("ol", class_="breadcrumb"):
-                        names = [
-                            li.get_text(strip=True) for li in breadcrumb.find_all("li")
-                        ][1:]
-                    else:
-                        names = []
-                    for key, name in zip(("country", "region", "place"), names):
-                        self._additional_attributes[key] = name
+            # Find stream source
+            patterns = [
+                r"source\s*:\s*['\"]([^'\"]*\.m3u8\?a=[^'\"]+)['\"]",
+                r"['\"]([^'\"]*live[^'\"]*\.m3u8\?a=[^'\"]+)['\"]",
+                r"(live[^'\"]*\.m3u8\?a=[^\s&\"']+)",
+            ]
 
-                    # Find stream source
-                    patterns = [
-                        r"source\s*:\s*['\"]([^'\"]*\.m3u8\?a=[^'\"]+)['\"]",
-                        r"['\"]([^'\"]*live[^'\"]*\.m3u8\?a=[^'\"]+)['\"]",
-                        r"(live[^'\"]*\.m3u8\?a=[^\s&\"']+)",
-                    ]
+            stream_path = None
+            for pattern in patterns:
+                if match := re.search(pattern, text, re.IGNORECASE):
+                    stream_path = match.group(1)
+                    break
 
-                    stream_path = None
-                    for pattern in patterns:
-                        if match := re.search(pattern, text, re.IGNORECASE):
-                            stream_path = match.group(1)
-                            break
-
-                    if not stream_path:
-                        if self._is_offline_page(soup):
-                            # Not a failure: the page says the webcam is off,
-                            # and that is the answer. The camera stays
-                            # available, it just has nothing to stream.
-                            self._async_set_offline(True)
-                        else:
-                            # The page answered and says nothing about being
-                            # offline, yet there is no stream on it - most
-                            # likely the site changed its markup. Worth a line
-                            # in the log, once, not one per attempt.
-                            self._async_set_offline(False)
-                            self._log_fetch_failure(
-                                "[%s] Found no stream on the webcam page %s, and "
-                                "nothing saying it is offline either",
-                                self.log_name,
-                                self._url,
-                                level=logging.WARNING,
-                            )
-                        self._async_write_status()
-                        return None
-
-                    if "livee.m3u8" in stream_path:
-                        stream_path = stream_path.replace("livee.m3u8", "live.m3u8")
-
-                    if self._failure_logged:
-                        _LOGGER.info(
-                            "[%s] Stream URL is reachable again", self.log_name
-                        )
-                        self._failure_logged = False
-
+            if not stream_path:
+                if self._is_offline_page(soup):
+                    # Not a failure: the page says the webcam is off,
+                    # and that is the answer. The camera stays
+                    # available, it just has nothing to stream.
+                    self._async_set_offline(True)
+                else:
+                    # The page answered and says nothing about being
+                    # offline, yet there is no stream on it - most
+                    # likely the site changed its markup. Worth a line
+                    # in the log, once, not one per attempt.
                     self._async_set_offline(False)
-                    self._async_write_status()
-                    return f"https://hd-auth.skylinewebcams.com/{stream_path}"
+                    self._log_fetch_failure(
+                        "[%s] Found no stream on the webcam page %s, and "
+                        "nothing saying it is offline either",
+                        self.log_name,
+                        self._url,
+                        level=logging.WARNING,
+                    )
+                self._async_write_status()
+                return None
 
+            if "livee.m3u8" in stream_path:
+                stream_path = stream_path.replace("livee.m3u8", "live.m3u8")
+
+            if self._failure_logged:
+                _LOGGER.info("[%s] Stream URL is reachable again", self.log_name)
+                self._failure_logged = False
+
+            self._async_set_offline(False)
+            self._async_write_status()
+            return f"https://hd-auth.skylinewebcams.com/{stream_path}"
+
+        except PageStatusError as err:
+            self._page_missing = err.status == 404
+            return self._handle_fetch_error("[%s] Webcam page answered %s", err.status)
         except (aiohttp.ClientError, asyncio.TimeoutError) as err:
             return self._handle_fetch_error(
                 "[%s] Network error while fetching stream URL: %s", err
@@ -1034,16 +1046,6 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
         # state is written.
         self._async_write_status()
         return None
-
-    async def _parse_html(self, text: str) -> BeautifulSoup:
-        """Parse a webcam page off the event loop.
-
-        The pages run to hundreds of kilobytes and html.parser is slow enough
-        that parsing them inline stalls the loop for every camera in turn.
-        """
-        return await self.hass.async_add_executor_job(
-            BeautifulSoup, text, "html.parser"
-        )
 
     @staticmethod
     def _is_offline_page(soup: BeautifulSoup) -> bool:
