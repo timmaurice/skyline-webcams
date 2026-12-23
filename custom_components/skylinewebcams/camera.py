@@ -72,6 +72,10 @@ MAX_BACKOFF_FAILURES = 7
 # With the backoff above the third failure comes some 35 seconds after the
 # first.
 UNAVAILABLE_AFTER_FAILURES = 3
+# The site's live playlist lists eight segments, so that is all a second viewer
+# can ask for. They go once no new one has come in for a while: nobody watches.
+SEGMENT_CACHE_SIZE = 8
+SEGMENT_CACHE_SECONDS = 60
 
 
 def local_server_url(hass: HomeAssistant) -> str | None:
@@ -216,11 +220,7 @@ class SkylineWebcamsHlsProxyView(HomeAssistantView):
             )
             return web.Response(status=403, text="Stream host not allowed")
 
-        is_ts_request = request.path.endswith(".ts") or (
-            target_url and ".ts" in target_url
-        )
-
-        if is_ts_request and target_url:
+        if segment_token:
             cached_data = camera.get_cached_ts(target_url)
             if cached_data:
                 content_type, body_bytes = cached_data
@@ -253,7 +253,9 @@ class SkylineWebcamsHlsProxyView(HomeAssistantView):
 
                 content_type = resp.headers.get("Content-Type", "")
 
-                if "mpegurl" in content_type.lower() or target_url.endswith(".m3u8"):
+                if "mpegurl" in content_type.lower() or urlparse(
+                    target_url
+                ).path.endswith(".m3u8"):
                     # Rewrite the M3U8 playlist
                     text = await resp.text()
 
@@ -334,38 +336,20 @@ class SkylineWebcamsHlsProxyView(HomeAssistantView):
                         content_type="application/vnd.apple.mpegurl",
                         headers={"Access-Control-Allow-Origin": "*"},
                     )
-                else:
-                    if is_ts_request and target_url:
-                        body_bytes = await resp.read()
-                        camera.put_cached_ts(target_url, content_type, body_bytes)
-                        return web.Response(
-                            body=body_bytes,
-                            headers={
-                                "Content-Type": content_type,
-                                "Access-Control-Allow-Origin": "*",
-                                "Cache-Control": "public, max-age=3600",
-                            },
-                        )
 
-                    # Stream the binary data incrementally
-                    headers = {
+                body_bytes = await resp.read()
+                camera.put_cached_ts(target_url, content_type, body_bytes)
+                return web.Response(
+                    body=body_bytes,
+                    headers={
                         "Content-Type": content_type,
                         "Access-Control-Allow-Origin": "*",
                         "Cache-Control": "public, max-age=3600",
-                    }
-                    if "Content-Length" in resp.headers:
-                        headers["Content-Length"] = resp.headers["Content-Length"]
-
-                    response = web.StreamResponse(
-                        status=200, reason="OK", headers=headers
-                    )
-                    await response.prepare(request)
-
-                    async for chunk in resp.content.iter_chunked(4096):
-                        await response.write(chunk)
-
-                    await response.write_eof()
-                    return response
+                    },
+                )
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            _LOGGER.warning("[%s] The stream did not answer: %r", camera.log_name, err)
+            return web.Response(status=502, text="Proxy fetch failed")
         except Exception:
             _LOGGER.exception("[%s] Error while proxying the stream", camera.log_name)
             return web.Response(status=502, text="Proxy error")
@@ -461,7 +445,7 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
         self._attr_available = True
         self._session = None
         self._ts_cache = OrderedDict()
-        self._ts_cache_capacity = 15
+        self._ts_cleanup: asyncio.TimerHandle | None = None
         # Segment URLs the proxy itself handed out, keyed by an opaque token.
         # The proxy never fetches a URL that is not in here.
         self._segment_urls: OrderedDict[str, str] = OrderedDict()
@@ -475,7 +459,11 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
 
     def get_session(self):
         if not self._session:
-            self._session = async_create_clientsession(self.hass)
+            # A stalled upstream is given up after seconds, a slow one is not.
+            self._session = async_create_clientsession(
+                self.hass,
+                timeout=aiohttp.ClientTimeout(connect=10, sock_read=10),
+            )
         return self._session
 
     def register_segment_url(self, url: str) -> str:
@@ -513,8 +501,16 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
         if url in self._ts_cache:
             self._ts_cache.move_to_end(url)
         self._ts_cache[url] = (content_type, data)
-        if len(self._ts_cache) > self._ts_cache_capacity:
+        if len(self._ts_cache) > SEGMENT_CACHE_SIZE:
             self._ts_cache.popitem(last=False)
+        self._cancel_ts_cleanup()
+        self._ts_cleanup = asyncio.get_running_loop().call_later(
+            SEGMENT_CACHE_SECONDS, self._ts_cache.clear
+        )
+
+    def _cancel_ts_cleanup(self) -> None:
+        if self._ts_cleanup is not None:
+            self._ts_cleanup.cancel()
 
     async def async_added_to_hass(self) -> None:
         """Run when entity is added to hass."""
@@ -537,6 +533,7 @@ class SkylineWebcamsCamera(Camera, RestoreEntity):
         # removed is not streamed from any more - its entry may well still be
         # loaded, when only the entity was deleted.
         self._async_cancel_recheck()
+        self._cancel_ts_cleanup()
         entry = self.platform.config_entry if self.platform else None
         if entry is None:
             self.hass.data.get(DOMAIN, {}).pop(self._entry_id, None)

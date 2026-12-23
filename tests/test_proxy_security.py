@@ -8,11 +8,15 @@ These tests pin that behaviour down.
 The async cases run on pytest-asyncio in auto mode, configured in pytest.ini.
 """
 
+import asyncio
 import types
+from unittest.mock import patch
 
 import pytest
 
 from custom_components.skylinewebcams.camera import (
+    SEGMENT_CACHE_SECONDS,
+    SEGMENT_CACHE_SIZE,
     SkylineWebcamsCamera,
     SkylineWebcamsHlsProxyView,
 )
@@ -154,10 +158,63 @@ def test_segment_table_is_bounded():
     assert camera.resolve_segment_url(tokens[-1]) is not None
 
 
-async def test_playlist_is_rewritten_to_tokens():
-    response = FakeResponse(
-        headers={"Content-Type": "application/vnd.apple.mpegurl"}, text=PLAYLIST
+async def test_the_segment_cache_is_bounded_and_goes_when_nobody_watches():
+    camera, _ = make_camera(FakeResponse())
+    loop = asyncio.get_running_loop()
+    with patch.object(loop, "call_later", wraps=loop.call_later) as call_later:
+        for i in range(20):
+            camera.put_cached_ts(f"{SEGMENT_URL}&i={i}", "video/mp2t", b"TS")
+
+    assert len(camera._ts_cache) == SEGMENT_CACHE_SIZE
+    assert camera.get_cached_ts(f"{SEGMENT_URL}&i=19") == ("video/mp2t", b"TS")
+
+    # Every new segment starts the wait again; only the last one runs out.
+    delay, clean_up = call_later.call_args.args
+    assert delay == SEGMENT_CACHE_SECONDS
+    clean_up()
+    assert camera.get_cached_ts(f"{SEGMENT_URL}&i=19") is None
+    camera._cancel_ts_cleanup()
+    assert camera._ts_cleanup.cancelled()
+
+
+def test_a_stalled_upstream_is_given_up():
+    """No bound on the whole transfer, but one on every wait within it."""
+    camera = SkylineWebcamsCamera(
+        hass=None, url=STREAM_URL, name="Test Cam", unique_id="t", entry_id="cam1"
     )
+    with patch(
+        "custom_components.skylinewebcams.camera.async_create_clientsession"
+    ) as create:
+        camera.get_session()
+
+    timeout = create.call_args.kwargs["timeout"]
+    assert timeout.connect == 10
+    assert timeout.sock_read == 10
+
+
+async def test_a_stalled_stream_is_answered_without_a_traceback(caplog):
+    class Stalled(FakeResponse):
+        async def read(self):
+            raise asyncio.TimeoutError
+
+    camera, _ = make_camera(Stalled(headers={"Content-Type": "video/mp2t"}))
+    key = f"{camera.proxy_token}.ts"
+    token = camera.register_segment_url(SEGMENT_URL)
+    result = await make_view(camera).get(
+        make_request(f"/api/skylinewebcams_proxy/{key}", {"seg": token}), key
+    )
+
+    assert result.status == 502
+    [record] = caplog.records
+    assert record.exc_info is None
+
+
+@pytest.mark.parametrize(
+    "content_type", ["application/vnd.apple.mpegurl", "text/plain", ""]
+)
+async def test_playlist_is_rewritten_to_tokens(content_type):
+    """Whatever upstream calls it: the path of the URL says it is a playlist."""
+    response = FakeResponse(headers={"Content-Type": content_type}, text=PLAYLIST)
     camera, _ = make_camera(response)
     view = make_view(camera)
 
@@ -224,6 +281,7 @@ async def test_segment_with_charset_content_type_is_served():
     assert result.status == 200
     assert result.body == b"TSDATA"
     assert session.requested == [SEGMENT_URL]
+    camera._cancel_ts_cleanup()
 
 
 def test_proxy_token_is_random_per_camera_and_not_the_entry_id():
